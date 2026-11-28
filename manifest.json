@@ -1,0 +1,19 @@
+{
+  "type": "plugin",
+  "id": "dev.yongyong.graph-view",
+  "name": "Graph View",
+  "version": "0.1.0",
+  "apiVersion": "2",
+  "settingsUi": "host",
+  "description": "Obsidian-style graph of notes, note links, and tags.",
+  "locales": {
+    "ko-KR": {
+      "name": "그래프 뷰",
+      "description": "노트, 노트 링크, 태그를 옵시디언처럼 그래프로 보여줍니다."
+    }
+  },
+  "author": "Yongjin",
+  "entry": "./main.js",
+  "platforms": ["web", "desktop"],
+  "permissions": ["notes:read", "ui:commands", "ui:panels", "ui:navigation"]
+}
