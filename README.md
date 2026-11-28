@@ -31,7 +31,15 @@ After installing, turn the plugin on, then open it from the plugin (puzzle) menu
 
 `notes:read`, `ui:commands`, `ui:panels`, `ui:navigation`. The plugin only reads notes; it never writes, deletes, or calls the network.
 
+## Limits
+
+- Layout is a simple all-pairs force layout. It stays smooth up to about 2,000 notes; larger workspaces open slower and animate at a lower frame rate.
+- Links written only inside code blocks or inline code are ignored.
+
 ## Tested
 
 Against a local EdgeEver development instance (upstream commit `e876a87`, 2026-11-28) with Playwright + Chrome:
-install by manifest URL, enable, open the panel, hover, title filter, `Links + tags`, click-to-open note, light and dark themes.
+install by manifest URL, enable, open the panel, hover, title filter, `Links + tags`, click-to-open note (clicking the
+largest node opened that note and closed the panel), a 60-link index note plus 80 notes, light and dark themes.
+An independent review's findings (hub layout divergence, empty state during loading, sync-triggered reloads, event
+listener retention, non-primary clicks, stale paging, and smaller edge cases) were fixed and covered by tests.

@@ -12,6 +12,8 @@ const CHARGE = 120;
 const LINK_DISTANCE = 50;
 const LINK_STRENGTH = 0.3;
 const GRAVITY = 0.04;
+const MIN_ZOOM = 0.02;
+const WARMUP_BUDGET_MS = 200;
 
 // Mirrors packages/shared/src/note-links.ts in EdgeEver.
 export const parseMemoLinkHref = (href) => {
@@ -28,7 +30,9 @@ export const parseMemoLinkHref = (href) => {
   }
 };
 
-const MARKDOWN_MEMO_LINK = /#memo=([^\s)"'\]>]+)/g;
+const MARKDOWN_MEMO_LINK = /#memo=([^\s)"'\]>\\]+)/g;
+// Links quoted inside code are text, not links.
+const stripCode = (markdown) => markdown.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
 
 export const collectLinkIds = (note) => {
   const ids = new Set();
@@ -43,7 +47,7 @@ export const collectLinkIds = (note) => {
     if (Array.isArray(node.content)) for (const child of node.content) visit(child);
   };
   visit(note.contentJson);
-  for (const match of String(note.contentMarkdown ?? "").matchAll(MARKDOWN_MEMO_LINK)) {
+  for (const match of stripCode(String(note.contentMarkdown ?? "")).matchAll(MARKDOWN_MEMO_LINK)) {
     add(MEMO_LINK_PREFIX + match[1]);
   }
   ids.delete(note.id);
@@ -82,7 +86,9 @@ export const buildGraph = (notes, { includeTags = false } = {}) => {
   }
   if (includeTags) {
     for (const note of notes) {
-      for (const tag of note.tags ?? []) {
+      for (const rawTag of note.tags ?? []) {
+        const tag = String(rawTag ?? "").trim();
+        if (!tag) continue;
         const id = `tag:${tag}`;
         if (!byId.has(id)) {
           const node = { id, kind: "tag", label: `#${tag}`, degree: 0 };
@@ -96,12 +102,16 @@ export const buildGraph = (notes, { includeTags = false } = {}) => {
   return { nodes, links };
 };
 
-export const loadAllNotes = async (notesApi, onProgress) => {
+// isStale lets a superseded or closed load stop between pages.
+export const loadAllNotes = async (notesApi, onProgress, isStale = () => false) => {
   const all = [];
+  const seen = new Set();
   let offset = 0;
   for (;;) {
+    if (isStale()) return null;
     const page = await notesApi.queryContent({ sort: "updated-desc", limit: PAGE_SIZE, offset });
-    all.push(...page.notes);
+    // Offsets can shift while notes change during paging; keep one copy per id.
+    for (const note of page.notes) if (!seen.has(note.id)) { seen.add(note.id); all.push(note); }
     onProgress?.(all.length, page.totalCount);
     if (page.nextOffset == null || page.notes.length === 0 || page.nextOffset <= offset) break;
     offset = page.nextOffset;
@@ -117,8 +127,8 @@ export const createSimulation = (graph, previous = new Map()) => {
     const radius = 30 * Math.sqrt(index + 1);
     return {
       ...node,
-      x: old?.x ?? Math.cos(angle) * radius,
-      y: old?.y ?? Math.sin(angle) * radius,
+      x: Number.isFinite(old?.x) ? old.x : Math.cos(angle) * radius,
+      y: Number.isFinite(old?.y) ? old.y : Math.sin(angle) * radius,
       vx: 0,
       vy: 0,
       fixed: false,
@@ -149,8 +159,11 @@ export const createSimulation = (graph, previous = new Map()) => {
       const dy = target.y - source.y;
       const distance = Math.sqrt(dx * dx + dy * dy) || 1;
       const pull = ((distance - LINK_DISTANCE) / distance) * LINK_STRENGTH * alpha;
-      source.vx += dx * pull; source.vy += dy * pull;
-      target.vx -= dx * pull; target.vy -= dy * pull;
+      // Split each spring by endpoint degree so hubs with many links stay stable.
+      const ws = 1 / Math.max(1, source.degree);
+      const wt = 1 / Math.max(1, target.degree);
+      source.vx += dx * pull * ws; source.vy += dy * pull * ws;
+      target.vx -= dx * pull * wt; target.vy -= dy * pull * wt;
     }
     for (const node of nodes) {
       node.vx -= node.x * GRAVITY * alpha;
@@ -182,8 +195,9 @@ const parseRgb = (color) => {
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [30, 30, 30];
 };
 
-const mountGraph = (context, container, shell, requestClose) => {
+const mountGraph = (context, container, shell, requestClose, setChangeListener) => {
   let mode = "links";
+  let loaded = false;
   let queryInput = "";
   let query = "";
   let notes = [];
@@ -235,7 +249,7 @@ const mountGraph = (context, container, shell, requestClose) => {
     }
     const w = Math.max(maxX - minX, 1) + 80;
     const h = Math.max(maxY - minY, 1) + 80;
-    camera.k = Math.min(2, Math.max(0.1, Math.min(size.w / w, size.h / h)));
+    camera.k = Math.min(2, Math.max(MIN_ZOOM, Math.min(size.w / w, size.h / h)));
     camera.x = -((minX + maxX) / 2) * camera.k;
     camera.y = -((minY + maxY) / 2) * camera.k;
     requestDraw();
@@ -308,8 +322,11 @@ const mountGraph = (context, container, shell, requestClose) => {
       if (!(isFocus || (showAll && lit(node)))) continue;
       ctx.globalAlpha = isFocus || !focus ? 0.9 : 0.3;
       ctx.fillStyle = text;
+      const lx = ox + node.x * camera.k;
+      const ly = oy + (node.y + nodeRadius(node)) * camera.k + 3;
+      if (lx < -100 || lx > size.w + 100 || ly < -20 || ly > size.h + 20) continue;
       const label = node.label.length > 24 ? `${node.label.slice(0, 23)}…` : node.label;
-      ctx.fillText(label, ox + node.x * camera.k, oy + (node.y + nodeRadius(node)) * camera.k + 3);
+      ctx.fillText(label, lx, ly);
     }
     ctx.globalAlpha = 1;
     if (moving) requestDraw();
@@ -336,7 +353,7 @@ const mountGraph = (context, container, shell, requestClose) => {
           options: [{ value: "links", label: "Links" }, { value: "tags", label: "Links + tags" }],
         },
       ],
-      empty: notes.length ? null : { title: "No notes yet", description: "Create notes and link them with the /note command to see them here." },
+      empty: loaded && !notes.length ? { title: "No notes yet", description: "Create notes and link them with the /note command to see them here." } : null,
       onAction: (id) => {
         if (id === "fit") { autoFit = true; fit(); }
         if (id === "refresh") void load();
@@ -364,8 +381,13 @@ const mountGraph = (context, container, shell, requestClose) => {
       neighbors.get(target.id).add(source.id);
     }
     hovered = null;
+    if (drag?.node) {
+      drag.node = sim.byId.get(drag.node.id) ?? null;
+      if (drag.node) drag.node.fixed = true;
+    }
     if (fresh) {
-      for (let i = 0; i < 150 && sim.tick(); i += 1);
+      const started = performance.now();
+      for (let i = 0; i < 150 && performance.now() - started < WARMUP_BUDGET_MS && sim.tick(); i += 1);
       fit();
     }
     status.textContent = "";
@@ -377,11 +399,13 @@ const mountGraph = (context, container, shell, requestClose) => {
     const token = ++loadToken;
     status.textContent = "Loading notes…";
     try {
-      const loaded = await loadAllNotes(context.notes, (count, total) => {
-        if (token === loadToken) status.textContent = `Loading notes… ${count}/${total}`;
-      });
-      if (disposed || token !== loadToken) return;
-      notes = loaded;
+      const isStale = () => disposed || token !== loadToken;
+      const result = await loadAllNotes(context.notes, (count, total) => {
+        if (!isStale()) status.textContent = `Loading notes… ${count}/${total}`;
+      }, isStale);
+      if (!result || isStale()) return;
+      notes = result;
+      loaded = true;
       rebuild();
     } catch (error) {
       if (disposed || token !== loadToken) return;
@@ -404,7 +428,7 @@ const mountGraph = (context, container, shell, requestClose) => {
   };
   const zoomAt = (sx, sy, factor) => {
     autoFit = false;
-    const k = Math.min(6, Math.max(0.1, camera.k * factor));
+    const k = Math.min(6, Math.max(MIN_ZOOM, camera.k * factor));
     const before = toWorld(sx, sy);
     camera.k = k;
     camera.x = sx - size.w / 2 - before.x * k;
@@ -413,6 +437,8 @@ const mountGraph = (context, container, shell, requestClose) => {
   };
 
   const onPointerDown = (event) => {
+    if (event.button !== 0) return;
+    if (pointers.size >= 2) return;
     canvas.setPointerCapture?.(event.pointerId);
     const p = localPoint(event);
     pointers.set(event.pointerId, p);
@@ -476,6 +502,15 @@ const mountGraph = (context, container, shell, requestClose) => {
     }
   };
 
+  // A cancelled gesture (e.g. the OS took over a touch) never counts as a click.
+  const onPointerCancel = (event) => {
+    pointers.delete(event.pointerId);
+    if (pointers.size < 2) pinch = null;
+    if (drag?.node) drag.node.fixed = false;
+    drag = null;
+    canvas.style.cursor = "grab";
+  };
+
   const onWheel = (event) => {
     event.preventDefault();
     const p = localPoint(event);
@@ -484,19 +519,21 @@ const mountGraph = (context, container, shell, requestClose) => {
 
   const onLeave = () => { if (!drag && hovered) { hovered = null; requestDraw(); } };
 
+  // Open first so a failed open (e.g. the note was deleted) keeps the graph visible.
   const openNote = async (noteId) => {
-    try { await requestClose(); } catch { /* panel may already be closing */ }
     try {
       await context.ui.openNote(noteId);
     } catch (error) {
-      context.ui.showNotice?.(`Could not open note: ${error?.message ?? error}`);
+      status.textContent = `Could not open note: ${error?.message ?? error}`;
+      return;
     }
+    try { await requestClose(); } catch { /* panel may already be closing */ }
   };
 
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerup", onPointerUp);
-  canvas.addEventListener("pointercancel", onPointerUp);
+  canvas.addEventListener("pointercancel", onPointerCancel);
   canvas.addEventListener("pointerleave", onLeave);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("dblclick", () => { autoFit = true; fit(); });
@@ -504,9 +541,7 @@ const mountGraph = (context, container, shell, requestClose) => {
   observer?.observe(container);
   window.addEventListener("resize", resize);
 
-  const disposeEvents = ["note.created", "note.updated", "note.deleted", "workspace.synced"]
-    .map((name) => context.events?.on?.(name, scheduleReload))
-    .filter((dispose) => typeof dispose === "function");
+  setChangeListener(scheduleReload);
 
   updateChrome();
   resize();
@@ -518,20 +553,48 @@ const mountGraph = (context, container, shell, requestClose) => {
     if (frame) cancelAnimationFrame(frame);
     observer?.disconnect();
     window.removeEventListener("resize", resize);
-    for (const dispose of disposeEvents) dispose();
+    setChangeListener(null);
     wrap.remove();
+    // Drop workspace content so nothing large outlives the panel.
+    notes = [];
+    sim = null;
+    neighbors = new Map();
+    canvas.width = 0;
+    canvas.height = 0;
+  };
+};
+
+// The host keeps event subscriptions until the plugin is disabled, so subscribe once
+// per activation and forward to whichever panel is currently mounted.
+export const subscribeToChanges = (context) => {
+  let listener = null;
+  const notify = () => listener?.();
+  const handlers = {
+    "note.created": notify,
+    "note.updated": notify,
+    "note.deleted": notify,
+    // Synced fires on every focus and timer; reload only when something changed.
+    "workspace.synced": (payload) => { if (payload?.changed || payload?.bootstrapped) notify(); },
+  };
+  const disposers = Object.entries(handlers)
+    .map(([name, handler]) => context.events?.on?.(name, handler))
+    .filter((dispose) => typeof dispose === "function");
+  return {
+    setListener: (next) => { listener = next; },
+    dispose: () => { listener = null; for (const dispose of disposers) dispose(); },
   };
 };
 
 export default {
   activate(context) {
+    const changes = subscribeToChanges(context);
     const disposePanel = context.ui.panels.register({
       id: PANEL_ID,
       title: "Graph View",
       purpose: "dashboard",
       presentation: "fullscreen",
       mount(container, { shell, requestClose }) {
-        return mountGraph(context, container, shell, requestClose);
+        return mountGraph(context, container, shell, requestClose, changes.setListener);
       },
     });
     const disposeCommand = context.commands.register({
@@ -542,6 +605,7 @@ export default {
     return () => {
       disposeCommand();
       disposePanel();
+      changes.dispose();
     };
   },
 };
